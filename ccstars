@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""ccStars - Favoriten fuer Claude-Code-Sessions in iTerm.
+
+Bookmarks liegen als Flatfile (JSON Lines) in bookmarks.jsonl neben diesem Skript.
+Befehle:
+  add     [--id SID] [--cwd DIR] [--title T] [--note N]   Session als Favorit speichern
+  list    [--json]                                        Favoriten anzeigen
+  running [--json]                                        laufende Claude-Sessions anzeigen
+  open    <id|prefix>                                     Session in iTerm fokussieren oder per --resume oeffnen
+  remove  <id|prefix>                                     Favorit entfernen
+  note    <id|prefix> <text>                              Notiz setzen
+  state                                                   Bookmarks + laufende Sessions als JSON (fuer die App)
+Ohne --id erkennt `add` die eigene Session ueber die Elternprozess-Kette
+(funktioniert, wenn es aus dem Bash-Tool einer Claude-Session aufgerufen wird).
+Liegt der Ordner auf einer Netzfreigabe, wird deren Quelle mitgespeichert, damit `open`
+den Ordner auch findet, wenn macOS die Freigabe spaeter unter /Volumes/x-1, x-2 ... mountet.
+"""
+import json, os, re, subprocess, sys, time, glob, shlex, fcntl
+from urllib.parse import unquote
+from contextlib import contextmanager
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+BOOKMARKS = os.path.join(HERE, "bookmarks.jsonl")
+CLAUDE_DIR = os.path.expanduser("~/.claude")
+SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
+PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
+
+
+# ---------- Bookmarks (Flatfile) ----------
+
+UUID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
+
+
+@contextmanager
+def locked():
+    """Exklusiver Lock fuer die ganze Lesen-Aendern-Schreiben-Transaktion."""
+    with open(BOOKMARKS + ".lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def load_bookmarks():
+    out = []
+    if not os.path.exists(BOOKMARKS):
+        return out
+    with open(BOOKMARKS, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                print(f"warn: ungueltige Zeile ignoriert: {line[:60]}", file=sys.stderr)
+    return out
+
+
+def save_bookmarks(items):
+    tmp = f"{BOOKMARKS}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for b in items:
+            f.write(json.dumps(b, ensure_ascii=False) + "\n")
+    os.replace(tmp, BOOKMARKS)
+
+
+def find_bookmark(items, key):
+    hits = [b for b in items if b["id"] == key or b["id"].startswith(key)]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        die(f"kein Favorit mit id '{key}'")
+    die(f"'{key}' ist nicht eindeutig: " + ", ".join(h["id"][:8] for h in hits))
+
+
+# ---------- Laufende Sessions ----------
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def tty_of(pid):
+    try:
+        t = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return "/dev/" + t if t and t != "??" else None
+    except Exception:
+        return None
+
+
+AUTO_TAB_RE = re.compile(r"^\S+\s.+\s\([^)]*\)$")   # "✳ Titel (python3)" = von iTerm/Claude gesetzt
+
+
+def iterm_tab_titles():
+    """tty -> vom User gesetzter Tab-Name (leer, wenn nur der Auto-Titel drinsteht)."""
+    # pgrep sieht GUI-Apps nicht zuverlaessig -> ps-Liste pruefen (osascript wuerde iTerm sonst starten)
+    procs = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True).stdout
+    if not re.search(r"iTerm\.app/Contents/MacOS/iTerm2$", procs, re.M):
+        return {}
+    script = '''
+tell application "iTerm2"
+  set out to ""
+  repeat with w in windows
+    repeat with t in tabs of w
+      set ttl to ""
+      try
+        set ttl to title of t
+      end try
+      repeat with s in sessions of t
+        set out to out & (tty of s) & "|" & ttl & linefeed
+      end repeat
+    end repeat
+  end repeat
+  return out
+end tell'''
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    if r.returncode != 0:
+        print("hinweis: iTerm-Tab-Namen nicht lesbar: " + r.stderr.strip()[-160:], file=sys.stderr)
+    titles = {}
+    for line in r.stdout.splitlines():
+        if "|" not in line:
+            continue
+        tty, ttl = line.split("|", 1)
+        ttl = ttl.strip()
+        if ttl and not AUTO_TAB_RE.match(ttl):
+            titles[tty] = ttl
+    return titles
+
+
+def read_session_file(path):
+    """Session-Datei validieren; None bei kaputter/unvollstaendiger Datei oder falschen Typen."""
+    try:
+        d = json.load(open(path))
+    except Exception:
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("pid"), int):
+        return None
+    if not isinstance(d.get("sessionId"), str) or not isinstance(d.get("cwd"), str):
+        return None
+    return d
+
+
+def is_claude_process(pid, started_at_ms=None):
+    """PID lebt, ist ein claude-Prozess und (wenn bekannt) seit der in der Datei notierten Zeit."""
+    if not pid_alive(pid):
+        return False
+    r = subprocess.run(["ps", "-o", "comm=,lstart=", "-p", str(pid)], capture_output=True, text=True,
+                       env={**os.environ, "LC_ALL": "C"}).stdout.strip()
+    if not r:
+        return False
+    comm, _, lstart = r.partition(" ")
+    if os.path.basename(comm) != "claude":
+        return False
+    if started_at_ms:
+        try:
+            ps_epoch = time.mktime(time.strptime(lstart.strip(), "%a %b %d %H:%M:%S %Y"))
+            if abs(ps_epoch - started_at_ms / 1000) > 5:
+                return False            # PID wiederverwendet
+        except ValueError:
+            pass
+    return True
+
+
+def running_sessions():
+    out = []
+    tabs = iterm_tab_titles()
+    for path in glob.glob(os.path.join(SESSIONS_DIR, "*.json")):
+        d = read_session_file(path)
+        if not d:
+            continue
+        pid = d["pid"]
+        if d.get("kind") not in (None, "interactive") or not is_claude_process(pid, d.get("startedAt")):
+            continue
+        tty = tty_of(pid)
+        out.append({
+            "pid": pid,
+            "id": d.get("sessionId"),
+            "cwd": d.get("cwd"),
+            "status": d.get("status"),
+            "tty": tty,
+            "tab": tabs.get(tty, ""),
+        })
+    return out
+
+
+def encode_project_dir(cwd):
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def transcript_path(sid, cwd=None):
+    if cwd:
+        p = os.path.join(PROJECTS_DIR, encode_project_dir(cwd), sid + ".jsonl")
+        if os.path.exists(p):
+            return p
+    hits = glob.glob(os.path.join(PROJECTS_DIR, "*", sid + ".jsonl"))
+    return hits[0] if hits else None
+
+
+def session_title(sid, cwd=None):
+    """Letzte ai-title-Zeile aus dem Transkript (zuerst nur das Dateiende lesen)."""
+    p = transcript_path(sid, cwd)
+    if not p:
+        return None
+    marker = b'"type":"ai-title"'
+    size = os.path.getsize(p)
+    with open(p, "rb") as f:
+        for chunk in (min(size, 512 * 1024), size):
+            f.seek(size - chunk)
+            data = f.read(chunk)
+            idx = data.rfind(marker)
+            while idx >= 0:
+                start = data.rfind(b"\n", 0, idx) + 1
+                end = data.find(b"\n", idx)
+                try:
+                    t = json.loads(data[start:end if end > 0 else None]).get("aiTitle")
+                    if t:
+                        return t
+                except Exception:
+                    pass                         # halbe Zeile (wird gerade geschrieben) -> weiter zurueck
+                idx = data.rfind(marker, 0, start - 1) if start > 1 else -1
+    return None
+
+
+def own_session():
+    """Session ermitteln, in deren Prozessbaum wir laufen (Bash-Tool -> claude)."""
+    pid = os.getppid()
+    for _ in range(15):
+        if pid <= 1:
+            break
+        p = os.path.join(SESSIONS_DIR, f"{pid}.json")
+        if os.path.exists(p):
+            d = read_session_file(p)
+            if d:
+                return {"pid": pid, "id": d["sessionId"], "cwd": d["cwd"]}
+        try:
+            pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                                     capture_output=True, text=True).stdout.strip() or 0)
+        except ValueError:
+            break
+    return None
+
+
+# ---------- iTerm ----------
+
+def osascript(script):
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    if r.returncode != 0:
+        die("osascript: " + r.stderr.strip())
+    return r.stdout.strip()
+
+
+def as_str(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def iterm_focus_tty(tty):
+    script = f'''
+tell application "iTerm2"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        if tty of s is {as_str(tty)} then
+          select t
+          select s
+          set index of w to 1
+          activate
+          return "ok"
+        end if
+      end repeat
+    end repeat
+  end repeat
+end tell
+return "notfound"'''
+    return osascript(script) == "ok"
+
+
+def iterm_open(cwd, sid, tab=""):
+    """Neuen iTerm-Tab im Ordner oeffnen, claude --resume starten, Tab-Namen best-effort setzen."""
+    cmd = f"cd {shlex.quote(cwd)} && claude --resume {shlex.quote(sid)}"
+    script = f'''
+tell application "iTerm2"
+  activate
+  if (count of windows) = 0 then
+    set w to (create window with default profile)
+    set t to current tab of w
+  else
+    tell current window
+      set t to (create tab with default profile)
+    end tell
+  end if
+  tell current session of t
+    write text {as_str(cmd)}
+    return tty
+  end tell
+end tell'''
+    tty = osascript(script)
+    if tab:
+        set_tab_title(tty, tab)
+
+
+def set_tab_title(tty, title):
+    """'Edit Tab Title'-Override setzen. Geht nur ueber die iTerm-Python-API
+    (AppleScript 'title of tab' ist nicht beschreibbar). Fehlt die API, passiert nichts."""
+    py = os.path.join(HERE, ".venv", "bin", "python")
+    helper = os.path.join(HERE, "iterm_tab_title.py")
+    sock = os.path.expanduser("~/Library/Application Support/iTerm2/private/socket")
+    if not (os.path.exists(py) and os.path.exists(helper) and os.path.exists(sock)):
+        print("hinweis: Tab-Name nicht gesetzt (iTerm-Python-API nicht aktiv, siehe README)", file=sys.stderr)
+        return False
+    try:
+        r = subprocess.run([py, helper, tty, title], capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            print("hinweis: Tab-Name nicht gesetzt: " + (r.stderr.strip() or r.stdout.strip())[-200:], file=sys.stderr)
+        return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        print("hinweis: Tab-Name nicht gesetzt (Timeout - API-Freigabe in iTerm bestaetigen?)", file=sys.stderr)
+        return False
+
+
+# ---------- Netzlaufwerke ----------
+# macOS haengt Netzfreigaben je nach Mount-Reihenfolge unter /Volumes/x, /Volumes/x-1, /Volumes/x-2 ...
+# ein (z.B. drei Server, die alle "c$" freigeben). Ein Favorit merkt sich deshalb die Quelle
+# (z.B. //user@host/c%24) und den Pfad relativ zum Mountpunkt; beim Oeffnen wird der aktuelle
+# Mountpunkt der Quelle gesucht und cwd im Flatfile nachgezogen.
+
+NET_FS = {"smbfs", "afpfs", "nfs", "webdav", "cifs"}
+MOUNT_RE = re.compile(r"^(?P<src>.+?) on (?P<point>/.+) \((?P<opts>[^)]*)\)$")
+MOUNT_KEYS = ("cwd", "share", "share_path")
+
+
+def network_mounts():
+    """Quelle -> Mountpunkt fuer alle gemounteten Netzfreigaben."""
+    out = {}
+    for line in subprocess.run(["mount"], capture_output=True, text=True).stdout.splitlines():
+        m = MOUNT_RE.match(line)
+        if m and m["opts"].split(",")[0].strip() in NET_FS:
+            out[m["src"]] = m["point"]
+    return out
+
+
+def share_of(path, mounts):
+    """(Quelle, Pfad relativ zum Mountpunkt), wenn path auf einer Netzfreigabe liegt, sonst None."""
+    best = None
+    for src, point in mounts.items():
+        if (path == point or path.startswith(point.rstrip("/") + "/")) and (not best or len(point) > len(best[1])):
+            best = (src, point)
+    if not best:
+        return None
+    return best[0], path[len(best[1]):].strip("/")
+
+
+def sibling_mounts(cwd):
+    """Fallback ohne gemerkte Quelle: /Volumes/x-1/rest -> alle /Volumes/x*/rest, die es gibt."""
+    m = re.match(r"^/Volumes/([^/]+)/(.*)$", cwd)
+    if not m:
+        return []
+    base, rest = re.sub(r"-\d+$", "", m.group(1)), m.group(2)
+    vol_re = re.compile(re.escape(base) + r"(-\d+)?$")
+    return [f"/Volumes/{v}/{rest}" for v in sorted(os.listdir("/Volumes"))
+            if vol_re.match(v) and os.path.isdir(f"/Volumes/{v}/{rest}")]
+
+
+def resolve_cwd(b, check=True):
+    """cwd/share/share_path des Favoriten auf den aktuellen Mountpunkt umbiegen (aendert b in place).
+    Gibt eine Fehlermeldung zurueck oder None. check=False: nur Mount-Tabelle, kein Dateizugriff
+    (fuer das schnelle `state` - ein haengendes Netzlaufwerk soll das Menue nicht blockieren)."""
+    mounts = network_mounts()
+    if b.get("share"):
+        point = mounts.get(b["share"])
+        if not point:
+            return f"Freigabe {unquote(b['share'])} ist nicht gemountet ({b['cwd']})" if check else None
+        cwd = os.path.join(point, b.get("share_path", "")).rstrip("/")
+        if check and not os.path.isdir(cwd):
+            return f"Ordner fehlt auf {unquote(b['share'])}: {cwd}"
+        b["cwd"] = cwd
+        return None
+    if not check:
+        return None
+    cwd = b["cwd"]
+    if not os.path.isdir(cwd):
+        hits = sibling_mounts(cwd)
+        if not hits:
+            return f"Ordner fehlt: {cwd}"
+        if len(hits) > 1:
+            return f"Ordner fehlt: {cwd} - nicht eindeutig: " + ", ".join(hits)
+        cwd = hits[0]
+    s = share_of(cwd, mounts)
+    if s:
+        b["share"], b["share_path"] = s
+    b["cwd"] = cwd
+    return None
+
+
+def mount_fields(b):
+    return tuple(b.get(k) for k in MOUNT_KEYS)
+
+
+def write_back(bookmarks):
+    """cwd/share/share_path der uebergebenen Favoriten ins Flatfile uebernehmen."""
+    by_id = {b["id"]: b for b in bookmarks}
+    now = time.strftime("%Y-%m-%dT%H:%M")
+    with locked():
+        items = load_bookmarks()
+        for x in items:
+            src = by_id.get(x["id"])
+            if src:
+                x.update({k: src[k] for k in MOUNT_KEYS if k in src}, updated=now)
+        save_bookmarks(items)
+
+
+# ---------- Befehle ----------
+
+def die(msg, code=1):
+    print("ccstars: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def cmd_add(args):
+    opts = parse_opts(args, ["id", "cwd", "title", "note"])
+    sid, cwd = opts.get("id"), opts.get("cwd")
+    if sid and not UUID_RE.match(sid):
+        die(f"ungueltige Session-ID: {sid!r}")
+    if cwd:
+        cwd = os.path.abspath(os.path.expanduser(cwd))
+    if not sid:
+        own = own_session()
+        if not own:
+            die("eigene Session nicht erkannt - bitte --id <session-id> --cwd <ordner> angeben")
+        sid, cwd = own["id"], cwd or own["cwd"]
+    tab = ""
+    for r in running_sessions():
+        if r["id"] == sid:
+            cwd = cwd or r["cwd"]
+            tab = r["tab"]
+    if not cwd:
+        if True:
+            p = transcript_path(sid)
+            if not p:
+                die(f"Session {sid} nicht gefunden (kein Transkript)")
+            die("cwd unbekannt - bitte --cwd angeben")
+    title = opts.get("title") or session_title(sid, cwd) or os.path.basename(cwd.rstrip("/"))
+    share = share_of(cwd, network_mounts())
+    now = time.strftime("%Y-%m-%dT%H:%M")
+    with locked():
+        items = load_bookmarks()
+        for b in items:
+            if b["id"] == sid:
+                b.update({"title": title, "cwd": cwd, "updated": now})
+                b.pop("share", None), b.pop("share_path", None)
+                if share:
+                    b["share"], b["share_path"] = share
+                if tab:
+                    b["tab"] = tab
+                if opts.get("note") is not None:
+                    b["note"] = opts["note"]
+                save_bookmarks(items)
+                print(f"aktualisiert: {title}  [{sid[:8]}]  {cwd}")
+                return
+        new = {"id": sid, "title": title, "tab": tab, "cwd": cwd, "note": opts.get("note", ""), "added": now}
+        if share:
+            new["share"], new["share_path"] = share
+        items.append(new)
+        save_bookmarks(items)
+    print(f"gespeichert: {title}  [{sid[:8]}]  {cwd}")
+
+
+def cmd_list(args):
+    items = load_bookmarks()
+    running = {r["id"]: r for r in running_sessions()}
+    for b in items:
+        r = running.get(b["id"])
+        b["running"] = bool(r)
+        b["pid"] = r["pid"] if r else None
+        b["tty"] = r["tty"] if r else None
+    if "--json" in args:
+        print(json.dumps(items, ensure_ascii=False))
+        return
+    if not items:
+        print("keine Favoriten (bookmarks.jsonl leer)")
+    for b in items:
+        mark = "●" if b["running"] else "○"
+        tab = f"[{b['tab']}] " if b.get("tab") else ""
+        print(f"{mark} {b['id'][:8]}  {tab}{b['title']}\n     {b['cwd']}" + (f"\n     {b['note']}" if b.get("note") else ""))
+
+
+def cmd_running(args):
+    marked = {b["id"] for b in load_bookmarks()}
+    out = []
+    for r in running_sessions():
+        r["title"] = session_title(r["id"], r["cwd"]) or os.path.basename(r["cwd"].rstrip("/"))
+        r["bookmarked"] = r["id"] in marked
+        out.append(r)
+    out.sort(key=lambda r: r["title"].lower())
+    if "--json" in args:
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    for r in out:
+        tab = f"[{r['tab']}] " if r.get("tab") else ""
+        print(f"{'★' if r['bookmarked'] else '☆'} {r['id'][:8]}  pid {r['pid']:<6} {tab}{r['title']}\n     {r['cwd']}")
+
+
+def cmd_state(args):
+    """Alles fuer die Menueleisten-App in einem Aufruf."""
+    items = load_bookmarks()
+    running = running_sessions()
+    by_id = {r["id"]: r for r in running}
+    for b in items:
+        r = by_id.get(b["id"])
+        b["running"] = bool(r)
+        b["pid"] = r["pid"] if r else None
+        if r and r["tab"]:
+            b["tab"] = r["tab"]          # live-Name gewinnt, solange die Session laeuft
+        b.setdefault("tab", "")
+    moved = []
+    for b in items:
+        if not b["running"]:
+            before = mount_fields(b)
+            resolve_cwd(b, check=False)
+            if mount_fields(b) != before:
+                moved.append(b)
+    if moved:
+        write_back(moved)
+    marked = {b["id"] for b in items}
+    for r in running:
+        r["title"] = session_title(r["id"], r["cwd"]) or os.path.basename(r["cwd"].rstrip("/"))
+        r["bookmarked"] = r["id"] in marked
+    running.sort(key=lambda r: r["title"].lower())
+    print(json.dumps({"bookmarks": items, "running": running, "file": BOOKMARKS}, ensure_ascii=False))
+
+
+def cmd_open(args):
+    if not args:
+        die("open <id>")
+    b = find_bookmark(load_bookmarks(), args[0])
+    if not UUID_RE.match(b["id"]):
+        die(f"ungueltige Session-ID im Flatfile: {b['id']!r}")
+    for r in running_sessions():
+        if r["id"] == b["id"] and r["tty"] and iterm_focus_tty(r["tty"]):
+            print(f"fokussiert: {b['title']}")
+            return
+    before = mount_fields(b)
+    err = resolve_cwd(b)
+    if err:
+        die(err)
+    if mount_fields(b) != before:
+        write_back([b])
+        print(f"Pfad angepasst: {b['cwd']}")
+    iterm_open(b["cwd"], b["id"], b.get("tab", ""))
+    print(f"geoeffnet: {b['title']}")
+
+
+def cmd_remove(args):
+    if not args:
+        die("remove <id>")
+    with locked():
+        items = load_bookmarks()
+        b = find_bookmark(items, args[0])
+        save_bookmarks([x for x in items if x["id"] != b["id"]])
+    print(f"entfernt: {b['title']}")
+
+
+def cmd_note(args):
+    if len(args) < 2:
+        die("note <id> <text>")
+    with locked():
+        items = load_bookmarks()
+        b = find_bookmark(items, args[0])
+        b["note"] = " ".join(args[1:])
+        save_bookmarks(items)
+    print(f"Notiz gesetzt: {b['title']}")
+
+
+def parse_opts(args, names):
+    opts, i = {}, 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--") and a[2:] in names:
+            if i + 1 >= len(args):
+                die(f"{a} braucht einen Wert")
+            opts[a[2:]] = args[i + 1]
+            i += 2
+        else:
+            die(f"unbekanntes Argument: {a}")
+    return opts
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmd, args = sys.argv[1], sys.argv[2:]
+    fn = {"add": cmd_add, "list": cmd_list, "running": cmd_running,
+          "open": cmd_open, "remove": cmd_remove, "note": cmd_note,
+          "state": cmd_state}.get(cmd)
+    if not fn:
+        die(f"unbekannter Befehl '{cmd}' (siehe --help)")
+    fn(args)
+
+
+if __name__ == "__main__":
+    main()

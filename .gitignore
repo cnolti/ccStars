@@ -1,0 +1,10 @@
+# persoenliche Favoriten - nie ins Repo
+bookmarks.jsonl
+bookmarks.jsonl.lock
+bookmarks.jsonl.*.tmp
+
+# Build/Umgebung
+ccStars.app/
+.venv/
+__pycache__/
+.DS_Store
